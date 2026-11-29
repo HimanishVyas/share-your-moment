@@ -1,0 +1,48 @@
+{
+  "expo": {
+    "name": "Share Your Moment",
+    "slug": "share-your-moment",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "app.shareyourmoment",
+      "infoPlist": {
+        "UIBackgroundModes": ["audio"]
+      }
+    },
+    "android": {
+      "adaptiveIcon": {
+        "backgroundColor": "#FFF4E6",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "package": "app.shareyourmoment"
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-router",
+      "@livekit/react-native-expo-plugin",
+      [
+        "@config-plugins/react-native-webrtc",
+        {
+          "cameraPermission": "Share Your Moment uses the camera only while you are live in a Moment.",
+          "microphonePermission": "Share Your Moment uses the microphone only while you are live in a Moment."
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Share Your Moment uses your location to find Moments near you. Your exact location is never shown to anyone."
+        }
+      ]
+    ],
+    "scheme": "shareyourmoment"
+  }
+}

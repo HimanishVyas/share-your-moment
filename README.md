@@ -1,3 +1,95 @@
 # Share Your Moment
 
-Share your moment. Experience it together.
+**Share your moment. Experience it together.**
+
+A social app for sharing real-time experiences with people nearby, or with your followers anywhere. Start a Moment, and people within your radius can join without following you. Nothing is recorded: when the Moment ends, it disappears.
+
+This is a **starter**: the core loop works end to end, with dev-only sign-in and an in-memory database.
+
+## What works
+
+- **Start a Moment** with a title and a starting media type (music/sound, voice, or live camera).
+- **Two modes**
+  - **Nearby**: pick a radius (50 m to 5 km). Only people inside it can see and join. Anonymous by default.
+  - **Followers**: your followers can join from anywhere.
+- **Discover**: a list of Moments around you and from people you follow.
+- **Join without following**, as a listener with a random alias.
+- **Live audio and camera** through LiveKit (WebRTC). The host can switch between music, voice and camera without ending the Moment.
+- **Reactions**: listeners send emoji the host sees live.
+- **Connection requests**: a participant asks to connect, the broadcaster accepts or ignores (silently). Accepted means they follow you.
+- **Followers / following** lists, remove a follower, unfollow.
+- **No recordings**, enforced in code (see below).
+
+Not built yet: real sign-in, photo/video/screen sharing, the private archive and preserved Profile Moments, payments, moderation. See [docs/roadmap.md](docs/roadmap.md) for how each open question in the concept could be tackled.
+
+## How privacy and "no recordings" are enforced
+
+| Promise | How |
+|---|---|
+| No recordings | The server never calls LiveKit Egress (its recording API), and tokens never include the `roomRecord` grant. A test checks this. |
+| The live experience disappears | Ending a Moment deletes the LiveKit room (everyone is disconnected) and wipes the stored location. Only minimal metadata stays (who, when). |
+| Anonymous broadcasting | An anonymous Moment shows a random alias (e.g. "Misty Peacock 42"). Your name and user id are never sent to listeners. Listeners get aliases too. |
+| Location privacy | Your exact location never leaves the server. Others see only "within 100 m"-style buckets. Joining re-checks the radius on the server, so a Moment's id can't be used to join from far away. |
+| Moments don't linger | The host app checks in every 30 s. A Moment drops out of discovery after 2 minutes of silence and is ended after 10. |
+| Connect only if you were there | Only people who actually joined can send a request, up to 30 minutes after the Moment ends. Ignoring is never shown to the sender. |
+
+## Stack and why
+
+| Part | Choice | Why |
+|---|---|---|
+| Mobile app | **Expo (React Native) + Expo Router, TypeScript** | One codebase for Android and iOS; same stack as your other project. Needs a *development build* (not Expo Go) because WebRTC is native code. |
+| Live media | **LiveKit** (open-source WebRTC SFU) | Handles audio/video rooms with many listeners, works on mobile networks, and has an official React Native SDK and Expo plugin. Free to self-host; LiveKit Cloud has a free tier to start. Recording is a separate opt-in service, so leaving it out is easy. |
+| API | **Node + Express + TypeScript + Zod** | Small, readable, easy to test. The server only decides who may join and mints short-lived LiveKit tokens; it never touches the media. |
+| Data | **In-memory** for now | Keeps the starter runnable with zero setup. Next: PostgreSQL (users, follows, requests) and Redis GEO or PostGIS for live Moments. |
+| Tests | **Vitest + Supertest** | Cover the whole example journey from the concept, plus the privacy rules. |
+
+## Run it
+
+You need Node 22+, Docker (for LiveKit), and Android Studio or Xcode for the dev build.
+
+```bash
+# 1. LiveKit (local, dev keys)
+docker compose up livekit
+
+# 2. API
+cd server
+npm install
+npm run dev          # http://localhost:3000
+npm test
+
+# 3. App (in another terminal)
+cd app
+npm install
+cp .env.example .env # set EXPO_PUBLIC_API_URL to your computer's LAN IP for a real phone
+npx expo run:android # or: npx expo run:ios   (first build takes a while)
+```
+
+For two phones on the same Wi-Fi, also point the server at LiveKit by your LAN IP so the phones can reach it: `LIVEKIT_URL=ws://192.168.x.x:7880 npm run dev`.
+
+To try it alone: sign in as "Asha" on one device and start a Nearby Moment, then sign in as "Ravi" on a second device (or emulator with a mocked location close by) and join.
+
+## API at a glance
+
+| Method | Path | What |
+|---|---|---|
+| POST | `/dev/users` | Dev sign-up `{ name }` |
+| POST | `/moments` | Start a Moment (nearby: `radiusM`, `location`, `anonymous`; followers: just `title`, `media`) |
+| GET | `/moments/discover?lat&lng` | `{ nearby, following }` |
+| POST | `/moments/:id/join` | Listener token. Nearby needs `{ location }` |
+| PATCH | `/moments/:id` | Host switches `media` |
+| POST | `/moments/:id/heartbeat` | Host keep-alive, optional new `location` |
+| POST | `/moments/:id/end` | End and close the room |
+| POST | `/moments/:id/connect` | Participant sends a connection request |
+| GET | `/connections/incoming` / `outgoing` | Requests |
+| POST | `/connections/:id/accept` / `ignore` | Broadcaster decides |
+| GET/DELETE | `/me/followers`, `/me/following` | Manage follows |
+
+Auth is a dev-only `x-user-id` header and is switched off when `NODE_ENV=production`.
+
+## Layout
+
+```
+app/      Expo app (screens in app/src/app)
+server/   API (server/src/app.ts has every route)
+docs/     Roadmap and open questions
+```
