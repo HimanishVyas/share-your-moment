@@ -4,7 +4,7 @@
 
 A social app for sharing real-time experiences with people nearby, or with your followers anywhere. Start a Moment, and people within your radius can join without following you. Nothing is recorded: when the Moment ends, it disappears.
 
-This is a **starter**: the core loop works end to end, with dev-only sign-in and an in-memory database.
+This is a **starter**: the core loop works end to end, with dev-only sign-in and a local SQLite database.
 
 ## What works
 
@@ -39,13 +39,13 @@ Not built yet: real sign-in, photo/video/screen sharing, the private archive and
 |---|---|---|
 | Mobile app | **Expo (React Native) + Expo Router, TypeScript** | One codebase for Android and iOS; same stack as your other project. Needs a *development build* (not Expo Go) because WebRTC is native code. |
 | Live media | **LiveKit** (open-source WebRTC SFU) | Handles audio/video rooms with many listeners, works on mobile networks, and has an official React Native SDK and Expo plugin. Free to self-host; LiveKit Cloud has a free tier to start. Recording is a separate opt-in service, so leaving it out is easy. |
-| API | **Node + Express + TypeScript + Zod** | Small, readable, easy to test. The server only decides who may join and mints short-lived LiveKit tokens; it never touches the media. |
-| Data | **In-memory** for now | Keeps the starter runnable with zero setup. Next: PostgreSQL (users, follows, requests) and Redis GEO or PostGIS for live Moments. |
-| Tests | **Vitest + Supertest** | Cover the whole example journey from the concept, plus the privacy rules. |
+| API | **Python: Django + Django REST Framework** | Django gives us database models, migrations and a structure that grows into accounts, follows and the future archive; DRF handles validation and JSON. The server only decides who may join and mints short-lived LiveKit tokens with the official `livekit-api` Python SDK. It never touches the media, so no Channels/WebSockets are needed yet. |
+| Data | **SQLite** via the Django ORM | Zero setup for development. Switch to PostgreSQL (with PostGIS for nearby search at scale) by changing `DATABASES`. |
+| Tests | **Django test runner + DRF APIClient** | Cover the whole example journey from the concept, plus the privacy rules. |
 
 ## Run it
 
-You need Node 22+, Docker (for LiveKit), and Android Studio or Xcode for the dev build.
+You need Python 3.12+, Node 22+ (for the app), Docker (for LiveKit), and Android Studio or Xcode for the dev build.
 
 ```bash
 # 1. LiveKit (local, dev keys)
@@ -53,9 +53,11 @@ docker compose up livekit
 
 # 2. API
 cd server
-npm install
-npm run dev          # http://localhost:3000
-npm test
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python manage.py migrate
+python manage.py runserver 0.0.0.0:3000   # http://localhost:3000
+python manage.py test
 
 # 3. App (in another terminal)
 cd app
@@ -64,7 +66,7 @@ cp .env.example .env # set EXPO_PUBLIC_API_URL to your computer's LAN IP for a r
 npx expo run:android # or: npx expo run:ios   (first build takes a while)
 ```
 
-For two phones on the same Wi-Fi, also point the server at LiveKit by your LAN IP so the phones can reach it: `LIVEKIT_URL=ws://192.168.x.x:7880 npm run dev`.
+For two phones on the same Wi-Fi, also point the server at LiveKit by your LAN IP so the phones can reach it: `LIVEKIT_URL=ws://192.168.x.x:7880 python manage.py runserver 0.0.0.0:3000`.
 
 To try it alone: sign in as "Asha" on one device and start a Nearby Moment, then sign in as "Ravi" on a second device (or emulator with a mocked location close by) and join.
 
@@ -84,12 +86,12 @@ To try it alone: sign in as "Asha" on one device and start a Nearby Moment, then
 | POST | `/connections/:id/accept` / `ignore` | Broadcaster decides |
 | GET/DELETE | `/me/followers`, `/me/following` | Manage follows |
 
-Auth is a dev-only `x-user-id` header and is switched off when `NODE_ENV=production`.
+Auth is a dev-only `x-user-id` header and is switched off when `DJANGO_DEBUG=false`.
 
 ## Layout
 
 ```
 app/      Expo app (screens in app/src/app)
-server/   API (server/src/app.ts has every route)
+server/   Django API (routes in server/moments/urls.py, logic in server/moments/views.py)
 docs/     Roadmap and open questions
 ```
