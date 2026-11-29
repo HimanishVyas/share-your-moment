@@ -70,6 +70,38 @@ For two phones on the same Wi-Fi, also point the server at LiveKit by your LAN I
 
 To try it alone: sign in as "Asha" on one device and start a Nearby Moment, then sign in as "Ravi" on a second device (or emulator with a mocked location close by) and join.
 
+## See it in a browser (quickest)
+
+The app also runs in a desktop browser, with real live audio and camera through LiveKit. Handy for a first look; the phone app is the real target.
+
+```bash
+docker compose up livekit                       # terminal 1
+cd server && python manage.py runserver 3000    # terminal 2 (after the setup above)
+cd app && EXPO_PUBLIC_API_URL=http://localhost:3000 npm run web   # terminal 3
+```
+
+Open two browser windows (one normal, one private) to be two people. Each window's location comes from the browser, so both will be "nearby". In the web build, `@livekit/react-native` is swapped for a small shim over LiveKit's web SDK (`app/src/lib/web/livekit.web-shim.js`); phones use the native SDK.
+
+## Try it on your Android phone
+
+LiveKit uses native code, so the app needs a **development build**; it will not open in Expo Go.
+
+**Option A: build on your computer** (needs Android Studio and a USB cable)
+
+1. Turn on Developer options and USB debugging on the phone, and plug it in.
+2. Run LiveKit and the server so the phone can reach them on your Wi-Fi:
+   `docker compose up livekit`, then in `server/`:
+   `LIVEKIT_URL=ws://<your-computer-LAN-IP>:7880 python manage.py runserver 0.0.0.0:3000`
+3. In `app/`, create `.env` with `EXPO_PUBLIC_API_URL=http://<your-computer-LAN-IP>:3000`, then run `npx expo run:android`. It installs the app on the phone.
+
+**Option B: get an APK from Expo's cloud** (needs a free Expo account, no Android Studio)
+
+1. `npm install -g eas-cli`, `eas login`, then in `app/`: `eas build:configure` and `eas build -p android --profile preview`.
+2. Open the link it prints on your phone and install the APK.
+3. The phone still needs to reach the server and LiveKit. For testing away from your Wi-Fi, use a free LiveKit Cloud project (set `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` on the server) and host the Django server somewhere public.
+
+A second phone, or the browser preview, can be the other person.
+
 ## API at a glance
 
 | Method | Path | What |

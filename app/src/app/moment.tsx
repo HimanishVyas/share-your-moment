@@ -164,7 +164,8 @@ function HostView({ room, onEnd }: { room: ActiveRoom; onEnd: () => void }) {
 
 function ListenerView({ room, onLeave }: { room: ActiveRoom; onLeave: () => void }) {
   const [media, setMedia] = useState<MediaKind>(room.moment.media);
-  const others = useRemoteParticipants();
+  // Everyone else in the room except the broadcaster.
+  const others = useRemoteParticipants().filter((p) => !p.identity.startsWith('host-'));
   const { recent, react } = useReactions();
   useDataChannel('state', (msg) => {
     try {
@@ -180,7 +181,7 @@ function ListenerView({ room, onLeave }: { room: ActiveRoom; onLeave: () => void
       <Text style={s.h1}>{room.moment.title}</Text>
       <Text style={s.muted}>
         with {room.moment.broadcaster.name}
-        {room.moment.broadcaster.anonymous ? ' (anonymous)' : ''} · you are "{room.alias}" · {others.length} others here
+        {room.moment.broadcaster.anonymous ? ' (anonymous)' : ''} · you are "{room.alias}" · {others.length === 1 ? '1 other listener' : `${others.length} other listeners`} here
       </Text>
       <Stage mediaLabel={`${MEDIA_ICON[media]} ${MEDIA_LABELS[media]}`} />
       <Text style={{ fontSize: 28, minHeight: 34 }}>{recent.join(' ')}</Text>
@@ -198,9 +199,10 @@ function ListenerView({ room, onLeave }: { room: ActiveRoom; onLeave: () => void
 }
 
 function ConnectButton({ room }: { room: ActiveRoom }) {
-  const { api } = useSession();
-  const [state, setState] = useState<'idle' | 'sent' | 'error'>(room.alreadyFollowing ? 'sent' : 'idle');
-  const [msg, setMsg] = useState<string | null>(room.alreadyFollowing ? 'You follow them.' : null);
+  const { api, setRoom } = useSession();
+  const done = room.alreadyFollowing || room.requestSent;
+  const [state, setState] = useState<'idle' | 'sent' | 'error'>(done ? 'sent' : 'idle');
+  const [msg, setMsg] = useState<string | null>(room.alreadyFollowing ? 'You follow them.' : room.requestSent ? 'Request sent.' : null);
   if (room.role !== 'listener') return null;
   return (
     <View style={{ gap: 4 }}>
@@ -211,6 +213,7 @@ function ConnectButton({ room }: { room: ActiveRoom }) {
         onPress={async () => {
           try {
             await api.connect(room.moment.id);
+            setRoom({ ...room, requestSent: true });
             setState('sent');
             setMsg('If they accept, you will follow them and see their future Moments.');
           } catch (e) {

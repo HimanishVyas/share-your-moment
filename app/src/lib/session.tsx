@@ -4,7 +4,7 @@ import { api, type LiveKitAccess, type MomentCard } from './api';
 type Me = { id: string; name: string };
 
 /** The room you are in right now, handed from the Start / Discover screens to the Moment screen. */
-export type ActiveRoom = { role: 'host' | 'listener'; moment: MomentCard; livekit: LiveKitAccess; alias?: string; alreadyFollowing?: boolean };
+export type ActiveRoom = { role: 'host' | 'listener'; moment: MomentCard; livekit: LiveKitAccess; alias?: string; alreadyFollowing?: boolean; requestSent?: boolean };
 
 type Session = {
   me: Me | null;
