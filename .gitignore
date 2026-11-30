@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.expo/
+*.log
+.env
+.env.*
+!.env.example
+android/
+ios/
+.venv/
+__pycache__/
+*.pyc
+db.sqlite3
+media/
