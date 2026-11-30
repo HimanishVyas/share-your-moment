@@ -1,13 +1,19 @@
 import base64
 import json
+import shutil
+import tempfile
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
+from pathlib import Path
 from unittest import mock
 
-from django.test import TestCase
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import TestCase, override_settings
+from PIL import Image
 from rest_framework.test import APIClient
 
 from moments.media import LiveKitMedia
-from moments.views import AUTO_END_AFTER, CONNECT_WINDOW, STALE_AFTER
+from moments.views import ARCHIVE_RETENTION, AUTO_END_AFTER, CONNECT_WINDOW, STALE_AFTER
 
 # A garden in Ahmedabad, a bench ~60 m away, and a café ~2 km away.
 GARDEN = {"lat": 23.0300, "lng": 72.5600}
@@ -32,6 +38,11 @@ class FakeMedia:
 
 class Base(TestCase):
     def setUp(self):
+        self.media_root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.media_root, ignore_errors=True)
+        ms = override_settings(MEDIA_ROOT=self.media_root)
+        ms.enable()
+        self.addCleanup(ms.disable)
         self.clock = datetime(2026, 12, 1, 12, 30, tzinfo=timezone.utc)
         self.media = FakeMedia()
         for p in (
@@ -122,7 +133,8 @@ class ExampleJourney(Base):
 
         out = self.call("get", "/connections/outgoing", ravi).json()["requests"][0]
         self.assertEqual((out["status"], out["to"]["name"]), ("accepted", "Asha"))
-        self.assertEqual(self.call("get", "/me/followers", asha).json()["people"], [{"id": ravi, "name": "Ravi"}])
+        people = self.call("get", "/me/followers", asha).json()["people"]
+        self.assertEqual([(p["id"], p["name"]) for p in people], [(ravi, "Ravi")])
 
         # 7. The Moment ends. The location is wiped and the room is closed.
         ended = self.call("post", f"/moments/{mid}/end", asha).json()
@@ -251,3 +263,114 @@ class LiveKitTokens(TestCase):
         host = decode(lk.token(room="r1", identity="host-r1", name="Asha", can_publish=True))["video"]
         self.assertTrue(host.get("canPublish", True))
         self.assertFalse(host.get("roomRecord", False))
+
+
+def jpeg_with_gps() -> bytes:
+    img = Image.new("RGB", (64, 48), (200, 120, 40))
+    exif = Image.Exif()
+    exif[0x8825] = {2: (23.0, 1.0, 48.0)}  # GPSInfo: latitude
+    exif[0x010F] = "PhoneMaker"
+    out = BytesIO()
+    img.save(out, "JPEG", exif=exif)
+    return out.getvalue()
+
+
+class Profiles(Base):
+    def test_profile_edit_and_public_view_hides_anonymous_moments(self):
+        asha, ravi = self.user("Asha"), self.user("Ravi")
+        me = self.call("patch", "/me", asha, {"bio": "Ragas at dusk", "handle": "asha.sings"}).json()
+        self.assertEqual((me["bio"], me["handle"]), ("Ragas at dusk", "asha.sings"))
+        self.assertEqual(self.call("patch", "/me", ravi, {"handle": "asha.sings"}).status_code, 409)
+        self.assertEqual(self.call("patch", "/me", ravi, {"handle": "Bad Handle!"}).status_code, 400)
+
+        # Asha broadcasts anonymously once, then ends it.
+        mid = self.start(asha).json()["moment"]["id"]
+        self.call("post", f"/moments/{mid}/end", asha)
+
+        self.assertEqual(self.call("get", "/me", asha).json()["moments"], 1)
+        public = self.call("get", f"/members/{asha}", ravi).json()
+        self.assertEqual(public["moments"], 0)
+        self.assertFalse(public["youFollow"])
+        self.assertNotIn("archive", public)
+
+    def test_dev_account_list(self):
+        self.user("Asha")
+        people = self.call("get", "/dev/users").json()["people"]
+        self.assertEqual(people[0]["name"], "Asha")
+        self.assertTrue(people[0]["handle"].startswith("asha_"))
+
+
+class PhotosAndArchive(Base):
+    def upload(self, who, mid, data=None):
+        f = SimpleUploadedFile("p.jpg", data or jpeg_with_gps(), content_type="image/jpeg")
+        return self.c.post(f"/moments/{mid}/photos", {"photo": f}, headers={"x-user-id": who})
+
+    def test_photo_shared_live_then_kept_privately_for_seven_days(self):
+        asha, ravi, outsider = self.user("Asha"), self.user("Ravi"), self.user("Kiran")
+        mid = self.start(asha).json()["moment"]["id"]
+        self.join(ravi, mid, BENCH)
+
+        # Only the host can share; the photo has its GPS EXIF stripped.
+        self.assertEqual(self.upload(ravi, mid).status_code, 403)
+        up = self.upload(asha, mid)
+        self.assertEqual(up.status_code, 201)
+        photo = up.json()
+        self.assertFalse(photo["kept"])
+        stored = list(Path(self.media_root).rglob("*.jpg"))
+        self.assertEqual(len(stored), 1)
+        self.assertNotIn(0x8825, Image.open(stored[0]).getexif())
+
+        # A not-a-photo is refused.
+        self.assertEqual(self.upload(asha, mid, b"not an image").status_code, 400)
+
+        # Participants see it (also on join), outsiders don't.
+        self.assertEqual(len(self.call("get", f"/moments/{mid}/photos", ravi).json()["photos"]), 1)
+        self.assertEqual(self.call("get", f"/moments/{mid}/photos", outsider).status_code, 403)
+        self.assertEqual(self.c.get(photo["url"]).status_code, 200)
+        self.assertEqual(self.c.get(photo["url"][:-3] + "xyz").status_code, 404)
+
+        # A second photo is shared but not kept.
+        second = self.upload(asha, mid).json()
+
+        # Asha taps Keep on the first one, then ends and keeps the summary card.
+        self.assertTrue(self.call("post", f"/moments/{mid}/photos/{photo['id']}/keep", asha).json()["kept"])
+        self.assertEqual(self.call("post", f"/moments/{mid}/photos/{photo['id']}/keep", ravi).status_code, 403)
+        self.tick(timedelta(minutes=20))
+        self.call("post", f"/moments/{mid}/end", asha, {"keepSummary": True, "peakListeners": 4, "reactions": 31})
+
+        # The live photo links stop working; the unkept photo is gone from disk.
+        self.assertEqual(self.c.get(photo["url"]).status_code, 404)
+        self.assertEqual(self.c.get(second["url"]).status_code, 404)
+        self.assertEqual(len(list(Path(self.media_root).rglob("*.jpg"))), 1)
+
+        arch = self.call("get", "/me/archive", asha).json()
+        self.assertEqual(arch["retentionDays"], 7)
+        kinds = sorted(i["kind"] for i in arch["items"])
+        self.assertEqual(kinds, ["photo", "summary"])
+        summary = next(i for i in arch["items"] if i["kind"] == "summary")
+        self.assertEqual((summary["peakListeners"], summary["reactions"], summary["durationS"]), (4, 31, 1200))
+        kept = next(i for i in arch["items"] if i["kind"] == "photo")
+        self.assertEqual(kept["daysLeft"], 7)
+        self.assertEqual(self.c.get(kept["url"]).status_code, 200)
+
+        # Nobody else has an archive view of it.
+        self.assertEqual(self.call("get", "/me/archive", ravi).json()["items"], [])
+
+        # After 7 days it is deleted for good, file included.
+        self.tick(ARCHIVE_RETENTION + timedelta(seconds=1))
+        self.assertEqual(self.call("get", "/me/archive", asha).json()["items"], [])
+        self.assertEqual(self.c.get(kept["url"]).status_code, 404)
+        self.assertEqual(list(Path(self.media_root).rglob("*.jpg")), [])
+
+    def test_unkeep_and_delete_from_archive(self):
+        asha = self.user("Asha")
+        mid = self.start(asha).json()["moment"]["id"]
+        p = self.upload(asha, mid).json()
+        self.call("post", f"/moments/{mid}/photos/{p['id']}/keep", asha)
+        self.assertFalse(self.call("delete", f"/moments/{mid}/photos/{p['id']}/keep", asha).json()["kept"])
+        self.call("post", f"/moments/{mid}/photos/{p['id']}/keep", asha)
+        self.call("post", f"/moments/{mid}/end", asha)
+        item = self.call("get", "/me/archive", asha).json()["items"][0]
+        self.assertEqual(self.call("delete", f"/me/archive/{item['id']}", asha).status_code, 204)
+        self.assertEqual(self.call("get", "/me/archive", asha).json()["items"], [])
+        self.assertEqual(list(Path(self.media_root).rglob("*.jpg")), [])

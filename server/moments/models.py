@@ -8,6 +8,10 @@ class Member(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     name = models.CharField(max_length=60)
+    handle = models.CharField(max_length=30, unique=True, null=True, blank=True)
+    bio = models.CharField(max_length=150, blank=True, default="")
+    # Index into the app's avatar palette, so everyone gets a colourful default avatar.
+    avatar_hue = models.PositiveSmallIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
 
 
@@ -54,6 +58,9 @@ class Moment(models.Model):
     started_at = models.DateTimeField()
     last_seen_at = models.DateTimeField()
     ended_at = models.DateTimeField(null=True, blank=True)
+    # Counters the host app reports, only used for the broadcaster's own summary card.
+    peak_listeners = models.PositiveIntegerField(default=0)
+    reaction_count = models.PositiveIntegerField(default=0)
 
 
 class Participant(models.Model):
@@ -85,3 +92,46 @@ class ConnectionRequest(models.Model):
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
     created_at = models.DateTimeField()
     decided_at = models.DateTimeField(null=True, blank=True)
+
+
+class MomentPhoto(models.Model):
+    """
+    A photo the broadcaster shared into a live Moment. It is only reachable by its
+    secret key (handed to people in the room) and is deleted when the Moment ends,
+    unless the broadcaster tapped Keep, which moves it to their private archive.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    moment = models.ForeignKey(Moment, on_delete=models.CASCADE, related_name="photos")
+    file = models.CharField(max_length=200, help_text="Path under MEDIA_ROOT")
+    key = models.CharField(max_length=64)
+    created_at = models.DateTimeField()
+
+
+class ArchiveItem(models.Model):
+    """
+    The broadcaster's private archive. Only ever things the broadcaster chose to keep
+    (a photo they shared, or a summary card of the Moment). Never the live stream,
+    never anything from listeners. Only the owner can see it, and it is deleted after
+    a fixed retention period.
+    """
+
+    class Kind(models.TextChoices):
+        PHOTO = "photo"
+        SUMMARY = "summary"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    owner = models.ForeignKey(Member, on_delete=models.CASCADE, related_name="archive")
+    kind = models.CharField(max_length=10, choices=Kind.choices)
+    # Set while the source Moment's photo still exists, so Keep can be undone during the Moment.
+    photo = models.OneToOneField(MomentPhoto, on_delete=models.SET_NULL, null=True, blank=True, related_name="archived")
+    file = models.CharField(max_length=200, blank=True, default="")
+    key = models.CharField(max_length=64, blank=True, default="")
+    moment_title = models.CharField(max_length=80)
+    moment_mode = models.CharField(max_length=10)
+    moment_started_at = models.DateTimeField()
+    duration_s = models.PositiveIntegerField(default=0)
+    peak_listeners = models.PositiveIntegerField(default=0)
+    reaction_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField()
+    expires_at = models.DateTimeField(db_index=True)

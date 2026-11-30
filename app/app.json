@@ -10,7 +10,9 @@
       "supportsTablet": true,
       "bundleIdentifier": "app.shareyourmoment",
       "infoPlist": {
-        "UIBackgroundModes": ["audio"]
+        "UIBackgroundModes": [
+          "audio"
+        ]
       }
     },
     "android": {
@@ -40,6 +42,14 @@
         "expo-location",
         {
           "locationWhenInUsePermission": "Share Your Moment uses your location to find Moments near you. Your exact location is never shown to anyone."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Share Your Moment lets you pick photos to share into your live Moment.",
+          "cameraPermission": false,
+          "microphonePermission": false
         }
       ]
     ],

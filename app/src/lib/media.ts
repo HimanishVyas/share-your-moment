@@ -1,15 +1,35 @@
 import type { MediaKind } from './api';
 
 export const MEDIA_LABELS: Record<MediaKind, string> = {
-  audio: 'Music / sound',
+  audio: 'Music',
   voice: 'Voice',
-  camera: 'Live camera',
-  image: 'Photo',
+  camera: 'Camera',
+  image: 'Photos',
   video: 'Video',
   screen: 'Screen',
 };
 
-/** What the starter can actually send today. The rest are on the roadmap (see README). */
-export const LIVE_MEDIA: MediaKind[] = ['audio', 'voice', 'camera'];
+/** What a Moment can start with. Photos are shared from inside a live Moment. */
+export const START_MEDIA: MediaKind[] = ['audio', 'voice', 'camera'];
+/** What the host can switch between while live. */
+export const LIVE_MEDIA: MediaKind[] = ['audio', 'voice', 'camera', 'image'];
 
-export const MEDIA_ICON: Record<MediaKind, string> = { audio: '🎵', voice: '🎙️', camera: '📷', image: '🖼️', video: '🎬', screen: '📱' };
+/** Ionicons names. */
+export const MEDIA_ICON: Record<MediaKind, string> = {
+  audio: 'musical-notes',
+  voice: 'mic',
+  camera: 'videocam',
+  image: 'images',
+  video: 'film',
+  screen: 'phone-portrait',
+};
+
+/** Background gradient per media type, used on tiles and the live stage. */
+export const MEDIA_GRADIENT: Record<MediaKind, [string, string, string]> = {
+  audio: ['#3A1C71', '#D76D77', '#FFAF7B'],
+  voice: ['#0F2027', '#2C5364', '#38B2AC'],
+  camera: ['#141E30', '#243B55', '#4A6FA5'],
+  image: ['#42275A', '#734B6D', '#C06C84'],
+  video: ['#1F1C2C', '#928DAB', '#C9C6DB'],
+  screen: ['#232526', '#414345', '#6B6E70'],
+};

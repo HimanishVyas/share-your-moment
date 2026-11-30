@@ -37,3 +37,25 @@ class OptionalLocation(serializers.Serializer):
 
 class DevUser(serializers.Serializer):
     name = serializers.CharField(max_length=60, trim_whitespace=True)
+
+
+class UpdateProfile(serializers.Serializer):
+    name = serializers.CharField(max_length=60, trim_whitespace=True, required=False)
+    bio = serializers.CharField(max_length=150, trim_whitespace=True, required=False, allow_blank=True)
+    handle = serializers.RegexField(r"^[a-z0-9_.]{3,30}$", required=False)
+    avatarHue = serializers.IntegerField(min_value=0, max_value=11, required=False)
+
+
+class Stats(serializers.Serializer):
+    """Counters the host app reports for its own summary card."""
+
+    peakListeners = serializers.IntegerField(min_value=0, max_value=100_000, required=False)
+    reactions = serializers.IntegerField(min_value=0, max_value=10_000_000, required=False)
+
+
+class EndMoment(Stats):
+    keepSummary = serializers.BooleanField(default=False)
+
+
+class Heartbeat(Stats):
+    location = LatLng(required=False)

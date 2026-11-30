@@ -8,12 +8,17 @@ Privacy rules live here:
 - "ignored" is never shown to the sender.
 """
 
+import re
 import secrets
 from datetime import timedelta
+from io import BytesIO
+from pathlib import Path
 
 from django.conf import settings
-from django.db import transaction
-from rest_framework.decorators import api_view
+from django.db import IntegrityError, transaction
+from django.http import FileResponse
+from rest_framework.decorators import api_view, parser_classes
+from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
 
 from . import clock
@@ -21,8 +26,8 @@ from .auth import current_member
 from .errors import HttpError
 from .geo import distance_bucket, haversine
 from .media import get_media
-from .models import ConnectionRequest, Follow, Member, Moment, Participant
-from .serializers import DevUser, LatLng as LatLngQuery, NewMoment, OptionalLocation, UpdateMoment
+from .models import ArchiveItem, ConnectionRequest, Follow, Member, Moment, MomentPhoto, Participant
+from .serializers import DevUser, EndMoment, Heartbeat, LatLng as LatLngQuery, NewMoment, OptionalLocation, UpdateMoment, UpdateProfile
 
 # A Moment drops out of discovery if the broadcaster's app stops checking in for this long...
 STALE_AFTER = timedelta(minutes=2)
@@ -30,6 +35,10 @@ STALE_AFTER = timedelta(minutes=2)
 AUTO_END_AFTER = timedelta(minutes=10)
 # Participants may still send a connection request this long after a Moment ends.
 CONNECT_WINDOW = timedelta(minutes=30)
+# Things a broadcaster keeps stay in their private archive this long, then are deleted.
+ARCHIVE_RETENTION = timedelta(days=7)
+MAX_PHOTO_BYTES = 8 * 1024 * 1024
+MAX_PHOTOS_PER_MOMENT = 30
 
 ADJECTIVES = ["Quiet", "Golden", "Wandering", "Misty", "Sunny", "Gentle", "Starry", "Breezy", "Velvet", "Amber"]
 NOUNS = ["Sparrow", "Lotus", "River", "Monsoon", "Peacock", "Banyan", "Firefly", "Comet", "Tide", "Koel"]
@@ -58,11 +67,29 @@ def end_moment(m: Moment) -> None:
     # Keep only minimal technical/safety metadata. The location is gone for good.
     m.lat = m.lng = None
     m.save()
+    # Photos shared in the room disappear with it, unless the broadcaster kept them.
+    for p in m.photos.all():
+        if not ArchiveItem.objects.filter(photo=p).exists():
+            delete_file(p.file)
+        p.delete()
     get_media().close_room(str(m.id))
 
 
+def delete_file(rel: str) -> None:
+    if rel:
+        (Path(settings.MEDIA_ROOT) / rel).unlink(missing_ok=True)
+
+
+def sweep_archive() -> None:
+    """Delete archive items past their retention period, files included."""
+    for item in ArchiveItem.objects.filter(expires_at__lte=clock.now()):
+        delete_file(item.file)
+        item.delete()
+
+
 def sweep() -> None:
-    """End Moments whose broadcaster vanished (app killed, phone died)."""
+    """End Moments whose broadcaster vanished (app killed, phone died), and expire old archive items."""
+    sweep_archive()
     for m in Moment.objects.filter(status=Moment.Status.LIVE, last_seen_at__lt=clock.now() - AUTO_END_AFTER):
         end_moment(m)
 
@@ -142,7 +169,16 @@ def host_token(me: Member, m: Moment) -> str:
 
 
 def person(u: Member) -> dict:
-    return {"id": str(u.id), "name": u.name}
+    return {"id": str(u.id), "name": u.name, "handle": u.handle, "avatarHue": u.avatar_hue}
+
+
+def make_handle(name: str) -> str:
+    base = re.sub(r"[^a-z0-9_]", "", name.lower().replace(" ", "_"))[:20] or "moment"
+    for _ in range(20):
+        h = f"{base}_{secrets.randbelow(900) + 100}"
+        if not Member.objects.filter(handle=h).exists():
+            return h
+    return f"{base}_{secrets.token_hex(4)}"
 
 
 def valid(serializer_cls, data):
@@ -159,25 +195,72 @@ def health(request):
     return Response({"ok": True})
 
 
-@api_view(["POST"])
+@api_view(["GET", "POST"])
 def dev_users(request):
     if not settings.DEV_AUTH:
         raise HttpError(404, "Not found")
+    if request.method == "GET":
+        # Dev-only account switcher.
+        return Response({"people": [person(u) for u in Member.objects.order_by("-created_at")[:30]]})
     body = valid(DevUser, request.data)
-    u = Member.objects.create(name=body["name"])
+    u = Member.objects.create(name=body["name"], handle=make_handle(body["name"]), avatar_hue=secrets.randbelow(12))
     return Response(person(u), status=201)
 
 
-@api_view(["GET"])
+def profile_view(u: Member, *, viewer: Member | None) -> dict:
+    """
+    A profile. Anonymous Moments are never counted or linked here, so a profile
+    can't be used to unmask who was broadcasting anonymously.
+    """
+    own = viewer is not None and viewer.id == u.id
+    moments = Moment.objects.filter(broadcaster=u)
+    data = {
+        **person(u),
+        "bio": u.bio,
+        "followers": Follow.objects.filter(target=u).count(),
+        "following": Follow.objects.filter(follower=u).count(),
+        "moments": moments.count() if own else moments.filter(anonymous=False).count(),
+    }
+    if own:
+        data["archive"] = ArchiveItem.objects.filter(owner=u, expires_at__gt=clock.now()).count()
+        return data
+    you_follow = viewer is not None and follows(viewer, u.id)
+    live = None
+    if you_follow:
+        lm = moments.filter(status=Moment.Status.LIVE, mode=Moment.Mode.FOLLOWERS, last_seen_at__gte=clock.now() - STALE_AFTER).first()
+        live = public_view(lm) if lm else None
+    return {
+        **data,
+        "youFollow": you_follow,
+        "followsYou": viewer is not None and follows(u, viewer.id),
+        "live": live,
+    }
+
+
+@api_view(["GET", "PATCH"])
 def me(request):
     me = current_member(request)
-    return Response(
-        {
-            **person(me),
-            "followers": Follow.objects.filter(target=me).count(),
-            "following": Follow.objects.filter(follower=me).count(),
-        }
-    )
+    if request.method == "PATCH":
+        body = valid(UpdateProfile, request.data)
+        for field, attr in (("name", "name"), ("bio", "bio"), ("handle", "handle"), ("avatarHue", "avatar_hue")):
+            if field in body:
+                setattr(me, attr, body[field])
+        try:
+            with transaction.atomic():
+                me.save()
+        except IntegrityError:
+            raise HttpError(409, "That username is taken") from None
+    sweep_archive()
+    return Response(profile_view(me, viewer=me))
+
+
+@api_view(["GET"])
+def member_profile(request, member_id):
+    viewer = current_member(request)
+    u = Member.objects.filter(id=member_id).first()
+    if u is None:
+        raise HttpError(404, "Not found")
+    return Response(profile_view(u, viewer=viewer))
 
 
 # ---- Start a Moment ---------------------------------------------------------
@@ -230,9 +313,10 @@ def moment_host_token(request, moment_id):
 def heartbeat(request, moment_id):
     """Broadcaster's app calls this every ~30 s. Location may change (e.g. on a train)."""
     _, m = own_moment(request, moment_id)
-    body = valid(OptionalLocation, request.data)
+    body = valid(Heartbeat, request.data)
     if m.status != Moment.Status.LIVE:
         raise HttpError(409, "Moment has ended")
+    record_stats(m, body)
     m.last_seen_at = clock.now()
     if body.get("location") and m.mode == Moment.Mode.NEARBY:
         m.lat, m.lng = body["location"]["lat"], body["location"]["lng"]
@@ -256,11 +340,182 @@ def update_moment(request, moment_id):
     return Response(host_view(m))
 
 
+def record_stats(m: Moment, body: dict) -> None:
+    m.peak_listeners = max(m.peak_listeners, body.get("peakListeners", 0))
+    m.reaction_count = max(m.reaction_count, body.get("reactions", 0))
+
+
 @api_view(["POST"])
 def end(request, moment_id):
-    _, m = own_moment(request, moment_id)
+    me, m = own_moment(request, moment_id)
+    body = valid(EndMoment, request.data)
+    was_live = m.status == Moment.Status.LIVE
+    if was_live:
+        record_stats(m, body)
     end_moment(m)
+    if was_live and body["keepSummary"]:
+        ArchiveItem.objects.create(owner=me, kind=ArchiveItem.Kind.SUMMARY, **archive_fields(m))
     return Response(host_view(m))
+
+
+# ---- Photos and the private archive ----------------------------------------
+
+
+def archive_fields(m: Moment) -> dict:
+    stamp = clock.now()
+    return {
+        "moment_title": m.title,
+        "moment_mode": m.mode,
+        "moment_started_at": m.started_at,
+        "duration_s": int(((m.ended_at or stamp) - m.started_at).total_seconds()),
+        "peak_listeners": m.peak_listeners,
+        "reaction_count": m.reaction_count,
+        "created_at": stamp,
+        "expires_at": stamp + ARCHIVE_RETENTION,
+    }
+
+
+def photo_url(kind: str, obj_id, key: str) -> str:
+    return f"/files/{kind}/{obj_id}/{key}"
+
+
+def photo_view(p: MomentPhoto) -> dict:
+    return {"id": str(p.id), "url": photo_url("p", p.id, p.key), "createdAt": iso(p.created_at)}
+
+
+def host_photo_view(p: MomentPhoto) -> dict:
+    return {**photo_view(p), "kept": ArchiveItem.objects.filter(photo=p).exists()}
+
+
+def archive_view(a: ArchiveItem) -> dict:
+    left = a.expires_at - clock.now()
+    return {
+        "id": str(a.id),
+        "kind": a.kind,
+        "url": photo_url("a", a.id, a.key) if a.file else None,
+        "moment": {"title": a.moment_title, "mode": a.moment_mode, "startedAt": iso(a.moment_started_at)},
+        "durationS": a.duration_s,
+        "peakListeners": a.peak_listeners,
+        "reactions": a.reaction_count,
+        "createdAt": iso(a.created_at),
+        "expiresAt": iso(a.expires_at),
+        "daysLeft": max(0, left.days + (1 if left.seconds else 0)),
+    }
+
+
+def clean_image(upload) -> tuple[bytes, str]:
+    """Accept only real JPEG/PNG/WebP images, and re-encode them so no EXIF (GPS!) survives."""
+    from PIL import Image, ImageOps
+
+    if upload is None:
+        raise HttpError(400, "Attach a photo")
+    if upload.size > MAX_PHOTO_BYTES:
+        raise HttpError(413, "Photo is too large (8 MB max)")
+    try:
+        img = Image.open(upload)
+        img.load()
+    except Exception:  # noqa: BLE001
+        raise HttpError(400, "That file is not a photo") from None
+    if img.format not in ("JPEG", "PNG", "WEBP", "MPO"):
+        raise HttpError(400, "Use a JPEG, PNG or WebP photo")
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((1600, 1600))
+    out = BytesIO()
+    img.save(out, "JPEG", quality=85)
+    return out.getvalue(), ".jpg"
+
+
+@api_view(["GET", "POST"])
+@parser_classes([MultiPartParser])
+def moment_photos(request, moment_id):
+    """POST: the broadcaster shares a photo into the room. GET: the photos shared so far (host or participants)."""
+    me = current_member(request)
+    m = get_moment(moment_id)
+    is_host = m.broadcaster_id == me.id
+    if request.method == "GET":
+        if not is_host and not Participant.objects.filter(moment=m, member=me).exists():
+            raise HttpError(403, "Join the Moment first")
+        photos = m.photos.order_by("created_at")
+        return Response({"photos": [host_photo_view(p) if is_host else photo_view(p) for p in photos]})
+
+    if not is_host:
+        raise HttpError(403, "Not your Moment")
+    if m.status != Moment.Status.LIVE:
+        raise HttpError(409, "Moment has ended")
+    if m.photos.count() >= MAX_PHOTOS_PER_MOMENT:
+        raise HttpError(409, "That's the most photos for one Moment")
+    data, ext = clean_image(request.FILES.get("photo"))
+    p = MomentPhoto(moment=m, key=secrets.token_urlsafe(24), created_at=clock.now())
+    p.file = f"moments/{m.id}/{p.id}{ext}"
+    path = Path(settings.MEDIA_ROOT) / p.file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    p.save()
+    m.last_seen_at = clock.now()
+    m.save(update_fields=["last_seen_at"])
+    return Response(host_photo_view(p), status=201)
+
+
+@api_view(["POST", "DELETE"])
+def keep_photo(request, moment_id, photo_id):
+    """The broadcaster taps Keep (POST) or un-Keep (DELETE) on a photo they shared."""
+    me, m = own_moment(request, moment_id)
+    p = m.photos.filter(id=photo_id).first()
+    if p is None:
+        raise HttpError(404, "Photo not found")
+    existing = ArchiveItem.objects.filter(photo=p).first()
+    if request.method == "DELETE":
+        if existing:
+            existing.delete()
+        return Response(host_photo_view(p))
+    if existing is None:
+        ArchiveItem.objects.create(owner=me, kind=ArchiveItem.Kind.PHOTO, photo=p, file=p.file, key=secrets.token_urlsafe(24), **archive_fields(m))
+    return Response(host_photo_view(p))
+
+
+@api_view(["GET"])
+def archive(request):
+    me = current_member(request)
+    sweep_archive()
+    items = ArchiveItem.objects.filter(owner=me).order_by("-created_at")
+    return Response({"items": [archive_view(a) for a in items], "retentionDays": ARCHIVE_RETENTION.days})
+
+
+@api_view(["DELETE"])
+def archive_item(request, item_id):
+    me = current_member(request)
+    a = ArchiveItem.objects.filter(id=item_id, owner=me).first()
+    if a:
+        if a.photo_id is None or a.photo is None:
+            delete_file(a.file)
+        a.delete()
+    return Response(status=204)
+
+
+def serve_file(request, kind, obj_id, key):
+    """
+    Photos are reached only by an unguessable key. A Moment's photos stop being
+    served the moment it ends; archive photos are deleted when they expire.
+    """
+    from django.http import Http404
+
+    if kind not in ("p", "a"):
+        raise Http404()
+    if kind == "p":
+        obj = MomentPhoto.objects.select_related("moment").filter(id=obj_id, key=key).first()
+        if obj is None or obj.moment.status != Moment.Status.LIVE:
+            raise Http404()
+    else:
+        obj = ArchiveItem.objects.filter(id=obj_id, key=key, expires_at__gt=clock.now()).first()
+        if obj is None or not obj.file:
+            raise Http404()
+    path = Path(settings.MEDIA_ROOT) / obj.file
+    if not path.exists():
+        raise Http404()
+    res = FileResponse(path.open("rb"), content_type="image/jpeg")
+    res["Cache-Control"] = "private, no-store"
+    res["Access-Control-Allow-Origin"] = "*"
+    return res
 
 
 # ---- Discover and join ------------------------------------------------------
@@ -300,6 +555,7 @@ def join(request, moment_id):
             "you": {"alias": p.alias},
             "livekit": livekit_access(token),
             "alreadyFollowing": follows(me, m.broadcaster_id),
+            "photos": [photo_view(p) for p in m.photos.order_by("created_at")],
         }
     )
 

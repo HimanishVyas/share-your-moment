@@ -4,7 +4,7 @@
 
 A social app for sharing real-time experiences with people nearby, or with your followers anywhere. Start a Moment, and people within your radius can join without following you. Nothing is recorded: when the Moment ends, it disappears.
 
-This is a **starter**: the core loop works end to end, with dev-only sign-in and a local SQLite database.
+The full app flow works end to end, with dev-only sign-in and a local SQLite database. The app follows familiar social-app patterns: bottom tabs, a row of live "stories" at the top of Home, a camera-style Go Live screen, and a full-screen live room with comments and floating reactions.
 
 ## What works
 
@@ -18,9 +18,14 @@ This is a **starter**: the core loop works end to end, with dev-only sign-in and
 - **Reactions**: listeners send emoji the host sees live.
 - **Connection requests**: a participant asks to connect, the broadcaster accepts or ignores (silently). Accepted means they follow you.
 - **Followers / following** lists, remove a follower, unfollow.
+- **Photos in a live Moment**: the host puts a photo on stage for everyone in the room. Photos are re-encoded (GPS and other EXIF removed), reachable only by a secret link, and deleted when the Moment ends.
+- **Private archive**: the host taps Keep on a photo (or keeps a summary card when ending). Kept items are visible only to them and delete themselves after **7 days**. Never the live stream, never anything from listeners.
+- **Live comments** and emoji reactions over the LiveKit data channel. Comments are never sent to the server or stored.
+- **Profiles**: name, username, bio, avatar colour, counts. Anonymous Moments are never counted or linked on a profile.
+- **Activity**: connection requests (Accept or Ignore) and requests you sent.
 - **No recordings**, enforced in code (see below).
 
-Not built yet: real sign-in, photo/video/screen sharing, the private archive and preserved Profile Moments, payments, moderation. See [docs/roadmap.md](docs/roadmap.md) for how each open question in the concept could be tackled.
+Not built yet: real sign-in, video/screen sharing, preserving archive items to the public profile, payments, moderation. See [docs/roadmap.md](docs/roadmap.md) for how each open question in the concept could be tackled.
 
 ## How privacy and "no recordings" are enforced
 
@@ -117,6 +122,11 @@ A second phone, or the browser preview, can be the other person.
 | GET | `/connections/incoming` / `outgoing` | Requests |
 | POST | `/connections/:id/accept` / `ignore` | Broadcaster decides |
 | GET/DELETE | `/me/followers`, `/me/following` | Manage follows |
+| GET/PATCH | `/me` | Your profile; edit `name`, `handle`, `bio`, `avatarHue` |
+| GET | `/members/:id` | Someone's profile |
+| GET/POST | `/moments/:id/photos` | Photos in the room (multipart `photo` to share, host only) |
+| POST/DELETE | `/moments/:id/photos/:pid/keep` | Keep / un-keep a photo in your archive |
+| GET | `/me/archive`, DELETE `/me/archive/:id` | Your private archive (7-day retention) |
 
 Auth is a dev-only `x-user-id` header and is switched off when `DJANGO_DEBUG=false`.
 

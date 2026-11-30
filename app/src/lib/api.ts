@@ -1,9 +1,22 @@
-const BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://10.0.2.2:3000';
+export const API_BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://10.0.2.2:3000';
 
 export type LatLng = { lat: number; lng: number };
 export type MediaKind = 'audio' | 'voice' | 'camera' | 'image' | 'video' | 'screen';
 export type Mode = 'nearby' | 'followers';
-export type Person = { id: string; name: string };
+export type Person = { id: string; name: string; handle: string | null; avatarHue: number };
+
+export type Profile = Person & {
+  bio: string;
+  followers: number;
+  following: number;
+  moments: number;
+  /** Own profile only. */
+  archive?: number;
+  /** Someone else's profile only. */
+  youFollow?: boolean;
+  followsYou?: boolean;
+  live?: MomentCard | null;
+};
 
 export type MomentCard = {
   id: string;
@@ -18,21 +31,44 @@ export type MomentCard = {
 };
 export type HostMoment = MomentCard & { radiusM: number | null; anonymous: boolean; lastSeenAt: string; endedAt: string | null };
 export type LiveKitAccess = { url: string; token: string };
+export type Photo = { id: string; url: string; createdAt: string; kept?: boolean };
+
+export type ArchiveItem = {
+  id: string;
+  kind: 'photo' | 'summary';
+  url: string | null;
+  moment: { title: string; mode: Mode; startedAt: string };
+  durationS: number;
+  peakListeners: number;
+  reactions: number;
+  createdAt: string;
+  expiresAt: string;
+  daysLeft: number;
+};
 
 export type IncomingRequest = { id: string; status: string; moment: { id: string; title: string }; from: Person; createdAt: string };
-export type OutgoingRequest = { id: string; status: 'sent' | 'accepted'; moment: { id: string; title: string }; to: { id: string | null; name: string }; createdAt: string };
+export type OutgoingRequest = { id: string; status: 'sent' | 'accepted'; moment: { id: string; title: string }; to: { id: string | null; name: string; handle?: string | null; avatarHue?: number }; createdAt: string };
 
 export type NewMoment =
   | { mode: 'nearby'; title: string; media: MediaKind; radiusM: number; anonymous: boolean; location: LatLng }
   | { mode: 'followers'; title: string; media: MediaKind };
 
+export type Stats = { peakListeners?: number; reactions?: number };
+
+/** A picked image, as expo-image-picker returns it. On web it also carries the File. */
+export type PickedImage = { uri: string; mimeType?: string | null; fileName?: string | null; file?: Blob };
+
 export class ApiError extends Error {}
 
+/** Absolute URL for a server-relative path such as a photo URL. */
+export const fileUrl = (path: string) => (path.startsWith('http') ? path : API_BASE + path);
+
 async function call<T>(userId: string | null, method: string, path: string, body?: unknown): Promise<T> {
-  const res = await fetch(BASE + path, {
+  const isForm = typeof FormData !== 'undefined' && body instanceof FormData;
+  const res = await fetch(API_BASE + path, {
     method,
-    headers: { 'content-type': 'application/json', ...(userId ? { 'x-user-id': userId } : {}) },
-    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { ...(isForm ? {} : { 'content-type': 'application/json' }), ...(userId ? { 'x-user-id': userId } : {}) },
+    body: body === undefined ? undefined : isForm ? (body as FormData) : JSON.stringify(body),
   });
   if (res.status === 204) return undefined as T;
   const data = await res.json().catch(() => ({}));
@@ -40,19 +76,42 @@ async function call<T>(userId: string | null, method: string, path: string, body
   return data as T;
 }
 
+function photoForm(img: PickedImage): FormData {
+  const form = new FormData();
+  if (img.file) {
+    form.append('photo', img.file, img.fileName ?? 'photo.jpg');
+  } else {
+    // React Native's FormData takes a { uri, name, type } object for files.
+    form.append('photo', { uri: img.uri, name: img.fileName ?? 'photo.jpg', type: img.mimeType ?? 'image/jpeg' } as unknown as Blob);
+  }
+  return form;
+}
+
 export const api = (userId: string | null) => ({
   devSignUp: (name: string) => call<Person>(null, 'POST', '/dev/users', { name }),
+  devAccounts: () => call<{ people: Person[] }>(null, 'GET', '/dev/users'),
+
+  me: () => call<Profile>(userId, 'GET', '/me'),
+  updateMe: (body: { name?: string; bio?: string; handle?: string; avatarHue?: number }) => call<Profile>(userId, 'PATCH', '/me', body),
+  profile: (id: string) => call<Profile>(userId, 'GET', `/members/${id}`),
 
   startMoment: (body: NewMoment) => call<{ moment: HostMoment; livekit: LiveKitAccess }>(userId, 'POST', '/moments', body),
   myLiveMoment: () => call<{ moment: HostMoment | null }>(userId, 'GET', '/moments/live'),
   hostToken: (id: string) => call<{ livekit: LiveKitAccess }>(userId, 'POST', `/moments/${id}/host-token`),
-  heartbeat: (id: string, location?: LatLng) => call<HostMoment>(userId, 'POST', `/moments/${id}/heartbeat`, { location }),
+  heartbeat: (id: string, location?: LatLng, stats?: Stats) => call<HostMoment>(userId, 'POST', `/moments/${id}/heartbeat`, { location, ...stats }),
   switchMedia: (id: string, media: MediaKind) => call<HostMoment>(userId, 'PATCH', `/moments/${id}`, { media }),
-  endMoment: (id: string) => call<HostMoment>(userId, 'POST', `/moments/${id}/end`),
+  endMoment: (id: string, body: Stats & { keepSummary?: boolean } = {}) => call<HostMoment>(userId, 'POST', `/moments/${id}/end`, body),
+
+  photos: (id: string) => call<{ photos: Photo[] }>(userId, 'GET', `/moments/${id}/photos`),
+  sharePhoto: (id: string, img: PickedImage) => call<Photo>(userId, 'POST', `/moments/${id}/photos`, photoForm(img)),
+  keepPhoto: (id: string, photoId: string, keep: boolean) => call<Photo>(userId, keep ? 'POST' : 'DELETE', `/moments/${id}/photos/${photoId}/keep`),
+
+  archive: () => call<{ items: ArchiveItem[]; retentionDays: number }>(userId, 'GET', '/me/archive'),
+  deleteArchiveItem: (id: string) => call<void>(userId, 'DELETE', `/me/archive/${id}`),
 
   discover: (at: LatLng) => call<{ nearby: MomentCard[]; following: MomentCard[] }>(userId, 'GET', `/moments/discover?lat=${at.lat}&lng=${at.lng}`),
   join: (id: string, location?: LatLng) =>
-    call<{ moment: MomentCard; you: { alias: string }; livekit: LiveKitAccess; alreadyFollowing: boolean }>(userId, 'POST', `/moments/${id}/join`, { location }),
+    call<{ moment: MomentCard; you: { alias: string }; livekit: LiveKitAccess; alreadyFollowing: boolean; photos: Photo[] }>(userId, 'POST', `/moments/${id}/join`, { location }),
   connect: (id: string) => call<OutgoingRequest>(userId, 'POST', `/moments/${id}/connect`),
 
   incoming: () => call<{ requests: IncomingRequest[] }>(userId, 'GET', '/connections/incoming'),
