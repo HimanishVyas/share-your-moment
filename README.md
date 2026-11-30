@@ -18,6 +18,7 @@ The full app flow works end to end, with dev-only sign-in and a local SQLite dat
 - **Reactions**: listeners send emoji the host sees live.
 - **Connection requests**: a participant asks to connect, the broadcaster accepts or ignores (silently). Accepted means they follow you.
 - **Followers / following** lists, remove a follower, unfollow.
+- **Personal radio (listen-along)**: the host puts a YouTube or Spotify song on their radio and talks over it. No music is re-broadcast: only the song and play position are shared. Listeners play YouTube through the official embedded player, in sync (within about half a second); Spotify listeners get a button to play the same song in their own Spotify. Hosts can also stream **their own music files** (they confirm they have the rights; files are deleted when the Moment ends). Tip: hosts should wear headphones.
 - **Photos in a live Moment**: the host puts a photo on stage for everyone in the room. Photos are re-encoded (GPS and other EXIF removed), reachable only by a secret link, and deleted when the Moment ends.
 - **Private archive**: the host taps Keep on a photo (or keeps a summary card when ending). Kept items are visible only to them and delete themselves after **7 days**. Never the live stream, never anything from listeners.
 - **Live comments** and emoji reactions over the LiveKit data channel. Comments are never sent to the server or stored.
@@ -127,6 +128,8 @@ A second phone, or the browser preview, can be the other person.
 | GET/POST | `/moments/:id/photos` | Photos in the room (multipart `photo` to share, host only) |
 | POST/DELETE | `/moments/:id/photos/:pid/keep` | Keep / un-keep a photo in your archive |
 | GET | `/me/archive`, DELETE `/me/archive/:id` | Your private archive (7-day retention) |
+| PUT/DELETE | `/moments/:id/now-playing` | Host sets the radio: `{provider: youtube\|spotify\|file, link \| trackId, positionMs, playing}` |
+| POST | `/moments/:id/tracks` | Host uploads own music (multipart `audio`, `ownRights=true`) |
 
 Auth is a dev-only `x-user-id` header and is switched off when `DJANGO_DEBUG=false`.
 

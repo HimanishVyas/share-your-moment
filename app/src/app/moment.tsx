@@ -4,11 +4,12 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { Track, type LocalVideoTrack } from 'livekit-client';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityIndicator, Animated, Easing, Image, KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Switch, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { RadioSheet, RadioStage, type PlayerReport, type SyncTarget } from '../components/radio/Radio';
 import { Avatar, Button, colors, duration, Icon, IconButton, LivePill, RING, st, type IconName } from '../components/ui';
-import { fileUrl, type MediaKind, type Photo } from '../lib/api';
+import { fileUrl, type MediaKind, type NowPlaying, type PickedImage, type Photo } from '../lib/api';
 import { currentLocation } from '../lib/location';
 import { LIVE_MEDIA, MEDIA_GRADIENT, MEDIA_ICON, MEDIA_LABELS } from '../lib/media';
 import { RoomAudio } from '../lib/RoomAudio';
@@ -28,6 +29,11 @@ function goHome() {
   if (router.canGoBack()) router.back();
   else router.replace('/');
 }
+
+/** What goes over the 'radio' data channel. */
+type RadioMsg = (NowPlaying & { stop?: false }) | { stop: true };
+const RADIO_SYNC_MS = 5_000;
+const RADIO_SAVE_MS = 20_000;
 
 type StageState = { media: MediaKind; photo: Photo | null };
 type Chat = { id: number; from: string; text: string; mine?: boolean };
@@ -163,7 +169,7 @@ function useChat(myName: string) {
 }
 
 /** The full-screen background: live camera, a photo on stage, or an animated gradient for audio. */
-function Stage({ stage }: { stage: StageState }) {
+function Stage({ stage, radio }: { stage: StageState; radio?: ReactNode }) {
   const tracks = useTracks([Track.Source.Camera]).filter(isTrackReference);
   const cam = tracks[0];
   const pulse = useRef(new Animated.Value(0)).current;
@@ -189,6 +195,13 @@ function Stage({ stage }: { stage: StageState }) {
     );
   }
   const media = stage.media;
+  if (media === 'radio') {
+    return (
+      <LinearGradient colors={MEDIA_GRADIENT.radio} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, justifyContent: 'center', paddingBottom: 150, paddingTop: 90 }}>
+        {radio}
+      </LinearGradient>
+    );
+  }
   return (
     <LinearGradient colors={MEDIA_GRADIENT[media]} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, alignItems: 'center', justifyContent: 'center' }}>
       <Animated.View
@@ -310,6 +323,12 @@ function HostView({ room, onEnded }: { room: ActiveRoom; onEnded: (s: Summary) =
   const [keepSummary, setKeepSummary] = useState(true);
   const [busyEnd, setBusyEnd] = useState(false);
   const [front, setFront] = useState(true);
+  const [np, setNp] = useState<NowPlaying | null>(room.moment.nowPlaying ?? null);
+  const [target, setTarget] = useState<SyncTarget | null>(() =>
+    room.moment.nowPlaying ? { positionMs: room.moment.nowPlaying.positionMs, playing: room.moment.nowPlaying.playing, at: Date.now() } : null,
+  );
+  const [radioSheet, setRadioSheet] = useState(room.moment.media === 'radio' && !room.moment.nowPlaying);
+  const report = useRef<PlayerReport | null>(null);
   const floaters = useFloaters();
   const reactionCount = useRef(0);
   const peak = useRef(0);
@@ -319,6 +338,7 @@ function HostView({ room, onEnded }: { room: ActiveRoom; onEnded: (s: Summary) =
   });
   const { chat, say } = useChat(room.moment.broadcaster.name);
   const { send: sendState } = useDataChannel('state');
+  const { send: sendRadio } = useDataChannel('radio');
   const id = room.moment.id;
   peak.current = Math.max(peak.current, listeners.length);
 
@@ -331,10 +351,84 @@ function HostView({ room, onEnded }: { room: ActiveRoom; onEnded: (s: Summary) =
   }, [api, id]);
 
   const broadcast = useCallback((s: StageState) => void sendState(encoder.encode(JSON.stringify(s)), { reliable: true }), [sendState]);
-  // Tell newcomers what's on stage.
+  // ---- radio: where the host's player is, shared with everyone every few seconds
+  const radioNow = useCallback((): { positionMs: number; playing: boolean } => {
+    if (np?.provider !== 'spotify' && report.current) return report.current;
+    return target ? { positionMs: Math.round(target.positionMs + (target.playing ? Date.now() - target.at : 0)), playing: target.playing } : { positionMs: 0, playing: false };
+  }, [np, target]);
+  const sendRadioNow = useCallback(() => {
+    const msg: RadioMsg = np ? { ...np, ...radioNow() } : { stop: true };
+    void sendRadio(encoder.encode(JSON.stringify(msg)), { reliable: true });
+  }, [np, radioNow, sendRadio]);
+  const saveRadio = useCallback(async () => {
+    if (!np) return;
+    const now = radioNow();
+    await api
+      .setNowPlaying(id, { provider: np.provider, link: np.link ?? undefined, trackId: np.provider === 'file' ? np.ref : undefined, ...now })
+      .catch(() => {});
+  }, [api, id, np, radioNow]);
   useEffect(() => {
-    if (listeners.length) broadcast(stage);
+    if (!np) return;
+    const a = setInterval(sendRadioNow, RADIO_SYNC_MS);
+    const b = setInterval(() => void saveRadio(), RADIO_SAVE_MS);
+    return () => {
+      clearInterval(a);
+      clearInterval(b);
+    };
+  }, [np, sendRadioNow, saveRadio]);
+  // Pausing or resuming (e.g. with the YouTube controls) is shared straight away.
+  const lastPlaying = useRef<boolean | null>(null);
+  const onReport = useCallback(
+    (r: PlayerReport) => {
+      report.current = r;
+      if (lastPlaying.current !== null && lastPlaying.current !== r.playing) {
+        sendRadioNow();
+        void saveRadio();
+      }
+      lastPlaying.current = r.playing;
+    },
+    [sendRadioNow, saveRadio],
+  );
+
+  // Tell newcomers what's on stage and on the radio.
+  useEffect(() => {
+    if (listeners.length) {
+      broadcast(stage);
+      if (np) sendRadioNow();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listeners.length, broadcast, stage]);
+
+  const playOnRadio = async (next: NowPlaying) => {
+    report.current = null;
+    lastPlaying.current = null;
+    setNp(next);
+    const t = { positionMs: 0, playing: true, at: Date.now() };
+    setTarget(t);
+    await show({ media: 'radio', photo: null });
+    void sendRadio(encoder.encode(JSON.stringify({ ...next, positionMs: 0, playing: true } satisfies RadioMsg)), { reliable: true });
+  };
+  const playLink = async (provider: 'youtube' | 'spotify', link: string) => {
+    const res = await api.setNowPlaying(id, { provider, link, positionMs: 0, playing: true });
+    await playOnRadio(res.nowPlaying);
+  };
+  const playFile = async (file: PickedImage) => {
+    const t = await api.uploadTrack(id, file);
+    const res = await api.setNowPlaying(id, { provider: 'file', trackId: t.id, positionMs: 0, playing: true });
+    await playOnRadio(res.nowPlaying);
+  };
+  const stopRadio = async () => {
+    setRadioSheet(false);
+    setNp(null);
+    setTarget(null);
+    report.current = null;
+    void sendRadio(encoder.encode(JSON.stringify({ stop: true } satisfies RadioMsg)), { reliable: true });
+    await api.stopRadio(id).catch(() => {});
+  };
+  const togglePlay = () => {
+    const now = radioNow();
+    setTarget({ positionMs: now.positionMs, playing: !now.playing, at: Date.now() });
+  };
 
   // Keep the Moment alive in discovery. A nearby broadcaster on the move updates their location.
   const nearby = room.moment.mode === 'nearby';
@@ -354,6 +448,7 @@ function HostView({ room, onEnded }: { room: ActiveRoom; onEnded: (s: Summary) =
 
   const show = async (next: StageState) => {
     setError(null);
+    if (next.media !== 'radio' && np) void stopRadio();
     try {
       await localParticipant.setMicrophoneEnabled(true);
       await localParticipant.setCameraEnabled(next.media === 'camera', { facingMode: front ? 'user' : 'environment' });
@@ -415,8 +510,8 @@ function HostView({ room, onEnded }: { room: ActiveRoom; onEnded: (s: Summary) =
 
   return (
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
-      <Stage stage={stage} />
-      <SafeAreaView style={{ flex: 1, justifyContent: 'space-between' }}>
+      <Stage stage={stage} radio={<RadioStage np={np} target={target} host onReport={onReport} onTogglePlay={togglePlay} onPick={() => setRadioSheet(true)} />} />
+      <SafeAreaView pointerEvents="box-none" style={{ flex: 1, justifyContent: 'space-between' }}>
         <TopBar
           room={room}
           count={listeners.length}
@@ -430,7 +525,18 @@ function HostView({ room, onEnded }: { room: ActiveRoom; onEnded: (s: Summary) =
         {/* Right rail: what you're sharing */}
         <View style={{ position: 'absolute', right: 8, top: 112, gap: 10 }}>
           {LIVE_MEDIA.filter((m) => m !== 'image').map((m) => (
-            <RailButton key={m} icon={MEDIA_ICON[m] as IconName} label={MEDIA_LABELS[m]} on={stage.media === m} onPress={() => void show({ media: m, photo: null })} />
+            <RailButton
+              key={m}
+              icon={MEDIA_ICON[m] as IconName}
+              label={MEDIA_LABELS[m]}
+              on={stage.media === m}
+              onPress={() => {
+                if (m === 'radio') {
+                  if (np) void show({ media: 'radio', photo: null });
+                  setRadioSheet(true);
+                } else void show({ media: m, photo: null });
+              }}
+            />
           ))}
           <RailButton icon="image" label="Photo" busy={uploading} on={stage.media === 'image'} onPress={() => void pickPhoto()} />
           {stage.media === 'camera' ? <RailButton icon="camera-reverse" label="Flip" onPress={() => void flip()} /> : null}
@@ -460,6 +566,8 @@ function HostView({ room, onEnded }: { room: ActiveRoom; onEnded: (s: Summary) =
           <CommentBar onSend={say} extra={<IconButton name="heart" color="#fff" size={28} label="React" onPress={() => react('❤️')} />} />
         </View>
       </SafeAreaView>
+
+      <RadioSheet visible={radioSheet} onClose={() => setRadioSheet(false)} onLink={playLink} onFile={playFile} onStop={() => void stopRadio()} playing={!!np} />
 
       {/* End sheet: decide what to keep, then end */}
       <Modal visible={ending} transparent animationType="slide" onRequestClose={() => setEnding(false)}>
@@ -558,6 +666,24 @@ function ListenerView({ room, onLeave }: { room: ActiveRoom; onLeave: () => void
   const react = useReactions(floaters.add);
   const { chat, say } = useChat(room.alias ?? 'You');
   const [showEmoji, setShowEmoji] = useState(false);
+  const [np, setNp] = useState<NowPlaying | null>(room.moment.nowPlaying ?? null);
+  const [target, setTarget] = useState<SyncTarget | null>(() =>
+    room.moment.nowPlaying ? { positionMs: room.moment.nowPlaying.positionMs, playing: room.moment.nowPlaying.playing, at: Date.now() } : null,
+  );
+  useDataChannel('radio', (msg) => {
+    try {
+      const m = JSON.parse(decoder.decode(msg.payload)) as RadioMsg;
+      if (m.stop) {
+        setNp(null);
+        setTarget(null);
+      } else if (m.provider && m.ref) {
+        setNp((prev) => (prev && prev.ref === m.ref && prev.provider === m.provider ? prev : m));
+        setTarget({ positionMs: m.positionMs, playing: m.playing, at: Date.now() });
+      }
+    } catch {
+      // ignore malformed
+    }
+  });
   useDataChannel('state', (msg) => {
     try {
       const next = JSON.parse(decoder.decode(msg.payload)) as StageState;
@@ -569,8 +695,8 @@ function ListenerView({ room, onLeave }: { room: ActiveRoom; onLeave: () => void
 
   return (
     <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1 }}>
-      <Stage stage={stage} />
-      <SafeAreaView style={{ flex: 1, justifyContent: 'space-between' }}>
+      <Stage stage={stage} radio={<RadioStage np={np} target={target} host={false} />} />
+      <SafeAreaView pointerEvents="box-none" style={{ flex: 1, justifyContent: 'space-between' }}>
         <TopBar room={room} count={others.length + 1} right={<IconButton name="close" color="#fff" size={30} label="Leave" onPress={onLeave} />} />
         {floaters.layer}
         <View>

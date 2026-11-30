@@ -26,8 +26,9 @@ from .auth import current_member
 from .errors import HttpError
 from .geo import distance_bucket, haversine
 from .media import get_media
-from .models import ArchiveItem, ConnectionRequest, Follow, Member, Moment, MomentPhoto, Participant
-from .serializers import DevUser, EndMoment, Heartbeat, LatLng as LatLngQuery, NewMoment, OptionalLocation, UpdateMoment, UpdateProfile
+from . import radio
+from .models import ArchiveItem, ConnectionRequest, Follow, Member, Moment, MomentPhoto, MomentTrack, Participant
+from .serializers import DevUser, EndMoment, Heartbeat, LatLng as LatLngQuery, NewMoment, NowPlaying, OptionalLocation, UpdateMoment, UpdateProfile
 
 # A Moment drops out of discovery if the broadcaster's app stops checking in for this long...
 STALE_AFTER = timedelta(minutes=2)
@@ -39,6 +40,8 @@ CONNECT_WINDOW = timedelta(minutes=30)
 ARCHIVE_RETENTION = timedelta(days=7)
 MAX_PHOTO_BYTES = 8 * 1024 * 1024
 MAX_PHOTOS_PER_MOMENT = 30
+MAX_TRACK_BYTES = 25 * 1024 * 1024
+MAX_TRACKS_PER_MOMENT = 20
 
 ADJECTIVES = ["Quiet", "Golden", "Wandering", "Misty", "Sunny", "Gentle", "Starry", "Breezy", "Velvet", "Amber"]
 NOUNS = ["Sparrow", "Lotus", "River", "Monsoon", "Peacock", "Banyan", "Firefly", "Comet", "Tide", "Koel"]
@@ -72,6 +75,12 @@ def end_moment(m: Moment) -> None:
         if not ArchiveItem.objects.filter(photo=p).exists():
             delete_file(p.file)
         p.delete()
+    # Music files never outlive the Moment, and are never archived.
+    for t in m.tracks.all():
+        delete_file(t.file)
+        t.delete()
+    m.now_playing = None
+    m.save(update_fields=["now_playing"])
     get_media().close_room(str(m.id))
 
 
@@ -133,7 +142,24 @@ def public_view(m: Moment, at: dict | None = None) -> dict:
         "distance": distance_bucket(haversine((at["lat"], at["lng"]), loc)) if at and loc else None,
         "participantCount": m.participants.count(),
         "startedAt": iso(m.started_at),
+        "nowPlaying": now_playing_view(m),
     }
+
+
+def now_playing_view(m: Moment) -> dict | None:
+    """What the radio is playing, with the position moved on to right now so a late joiner lands in sync."""
+    np = m.now_playing
+    if not np or m.status != Moment.Status.LIVE:
+        return None
+    position = np["positionMs"]
+    if np["playing"]:
+        from datetime import datetime
+
+        elapsed = clock.now() - datetime.fromisoformat(np["updatedAt"].replace("Z", "+00:00"))
+        position += max(0, int(elapsed.total_seconds() * 1000))
+    view = {k: np.get(k) for k in ("provider", "ref", "title", "author", "thumb", "playing", "link", "url")}
+    view["positionMs"] = position
+    return view
 
 
 def host_view(m: Moment) -> dict:
@@ -358,6 +384,77 @@ def end(request, moment_id):
     return Response(host_view(m))
 
 
+# ---- Radio: listen-along and the host's own music files ---------------------
+
+
+@api_view(["PUT", "DELETE"])
+def now_playing(request, moment_id):
+    """
+    The host sets what the radio is playing (or stops it). For YouTube and Spotify
+    only the track and position are stored; listeners play it from the service.
+    """
+    _, m = own_moment(request, moment_id)
+    if m.status != Moment.Status.LIVE:
+        raise HttpError(409, "Moment has ended")
+    if request.method == "DELETE":
+        m.now_playing = None
+    else:
+        body = valid(NowPlaying, request.data)
+        provider = body["provider"]
+        np = {"provider": provider, "positionMs": body["positionMs"], "playing": body["playing"], "updatedAt": iso(clock.now())}
+        if provider == "file":
+            t = m.tracks.filter(id=body.get("trackId")).first() if body.get("trackId") else None
+            if t is None:
+                raise HttpError(400, "Upload the music file first")
+            np.update(ref=str(t.id), title=t.title, author="", thumb="", url=photo_url("t", t.id, t.key))
+        else:
+            ref = radio.parse_link(provider, body.get("link", ""))
+            if ref is None:
+                raise HttpError(400, f"That doesn't look like a {'YouTube' if provider == 'youtube' else 'Spotify track'} link")
+            same = m.now_playing and m.now_playing.get("ref") == ref
+            meta = {k: m.now_playing.get(k, "") for k in ("title", "author", "thumb")} if same else radio.oembed(provider, ref)
+            np.update(ref=ref, link=radio.canonical_url(provider, ref), title=meta.get("title") or ("YouTube video" if provider == "youtube" else "Spotify track"), author=meta.get("author", ""), thumb=meta.get("thumb", ""))
+        m.now_playing = np
+        if m.media != Moment.Media.RADIO:
+            m.media = Moment.Media.RADIO
+    m.last_seen_at = clock.now()
+    m.save()
+    return Response({"nowPlaying": now_playing_view(m)})
+
+
+@api_view(["POST"])
+@parser_classes([MultiPartParser])
+def moment_tracks(request, moment_id):
+    """The host uploads a music file they have the rights to. Deleted when the Moment ends."""
+    _, m = own_moment(request, moment_id)
+    if m.status != Moment.Status.LIVE:
+        raise HttpError(409, "Moment has ended")
+    if str(request.data.get("ownRights", "")).lower() != "true":
+        raise HttpError(400, "Confirm you have the right to share this music")
+    f = request.FILES.get("audio")
+    if f is None:
+        raise HttpError(400, "Attach a music file")
+    if f.size > MAX_TRACK_BYTES:
+        raise HttpError(413, "Music file is too large (25 MB max)")
+    if m.tracks.count() >= MAX_TRACKS_PER_MOMENT:
+        raise HttpError(409, "That's the most music files for one Moment")
+    ext = Path(f.name or "").suffix.lower()
+    ctype = (f.content_type or "").split(";")[0].lower()
+    if ctype not in radio.AUDIO_TYPES and ext not in radio.EXT_TYPES:
+        raise HttpError(400, "Use an MP3, M4A, AAC, OGG, WAV or FLAC file")
+    if ctype not in radio.AUDIO_TYPES:
+        ctype = radio.EXT_TYPES[ext]
+    t = MomentTrack(moment=m, key=secrets.token_urlsafe(24), title=(Path(f.name or "Music").stem or "Music")[:120], content_type=ctype, created_at=clock.now())
+    t.file = f"tracks/{m.id}/{t.id}{radio.AUDIO_TYPES[ctype]}"
+    path = Path(settings.MEDIA_ROOT) / t.file
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as out:
+        for chunk in f.chunks():
+            out.write(chunk)
+    t.save()
+    return Response({"id": str(t.id), "title": t.title, "url": photo_url("t", t.id, t.key)}, status=201)
+
+
 # ---- Photos and the private archive ----------------------------------------
 
 
@@ -499,9 +596,15 @@ def serve_file(request, kind, obj_id, key):
     """
     from django.http import Http404
 
-    if kind not in ("p", "a"):
+    if kind not in ("p", "a", "t"):
         raise Http404()
-    if kind == "p":
+    content_type = "image/jpeg"
+    if kind == "t":
+        obj = MomentTrack.objects.select_related("moment").filter(id=obj_id, key=key).first()
+        if obj is None or obj.moment.status != Moment.Status.LIVE:
+            raise Http404()
+        content_type = obj.content_type
+    elif kind == "p":
         obj = MomentPhoto.objects.select_related("moment").filter(id=obj_id, key=key).first()
         if obj is None or obj.moment.status != Moment.Status.LIVE:
             raise Http404()
@@ -512,7 +615,7 @@ def serve_file(request, kind, obj_id, key):
     path = Path(settings.MEDIA_ROOT) / obj.file
     if not path.exists():
         raise Http404()
-    res = FileResponse(path.open("rb"), content_type="image/jpeg")
+    res = ranged(request, path, content_type) if kind == "t" else FileResponse(path.open("rb"), content_type=content_type)
     res["Cache-Control"] = "private, no-store"
     res["Access-Control-Allow-Origin"] = "*"
     return res
@@ -682,3 +785,31 @@ def unfollow(request, member_id):
     me = current_member(request)
     Follow.objects.filter(follower=me, target_id=member_id).delete()
     return Response(status=204)
+
+
+def ranged(request, path: Path, content_type: str):
+    """Serve a music file with HTTP Range support, so players can seek (needed to stay in sync)."""
+    from django.http import HttpResponse
+
+    size = path.stat().st_size
+    m = re.match(r"bytes=(\d*)-(\d*)", request.headers.get("Range", ""))
+    if not m or (not m.group(1) and not m.group(2)):
+        res = FileResponse(path.open("rb"), content_type=content_type)
+        res["Accept-Ranges"] = "bytes"
+        return res
+    if m.group(1):
+        start = int(m.group(1))
+        end = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
+    else:
+        start, end = max(0, size - int(m.group(2))), size - 1
+    if start >= size or start > end:
+        res = HttpResponse(status=416)
+        res["Content-Range"] = f"bytes */{size}"
+        return res
+    with path.open("rb") as fh:
+        fh.seek(start)
+        data = fh.read(end - start + 1)
+    res = HttpResponse(data, status=206, content_type=content_type)
+    res["Content-Range"] = f"bytes {start}-{end}/{size}"
+    res["Accept-Ranges"] = "bytes"
+    return res

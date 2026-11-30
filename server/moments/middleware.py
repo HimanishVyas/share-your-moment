@@ -13,6 +13,6 @@ class DevCorsMiddleware:
     def __call__(self, request):
         res = HttpResponse(status=204) if request.method == "OPTIONS" else self.get_response(request)
         res["Access-Control-Allow-Origin"] = "*"
-        res["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
-        res["Access-Control-Allow-Headers"] = "content-type, x-user-id"
+        res["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+        res["Access-Control-Allow-Headers"] = "content-type, x-user-id, range"
         return res

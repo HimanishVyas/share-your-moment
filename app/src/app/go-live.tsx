@@ -26,7 +26,7 @@ export default function GoLive() {
   const [mode, setMode] = useState<Mode>('nearby');
   const [radius, setRadius] = useState<string>('100');
   const [anon, setAnon] = useState(true);
-  const [media, setMedia] = useState<MediaKind>('camera');
+  const [media, setMedia] = useState<MediaKind>('radio');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 

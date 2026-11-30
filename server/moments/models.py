@@ -38,6 +38,8 @@ class Moment(models.Model):
         IMAGE = "image"
         VIDEO = "video"
         SCREEN = "screen"
+        # Listen-along radio: a YouTube/Spotify track or the host's own music file, played in sync.
+        RADIO = "radio"
 
     class Status(models.TextChoices):
         LIVE = "live"
@@ -61,6 +63,8 @@ class Moment(models.Model):
     # Counters the host app reports, only used for the broadcaster's own summary card.
     peak_listeners = models.PositiveIntegerField(default=0)
     reaction_count = models.PositiveIntegerField(default=0)
+    # What the radio is playing: {provider, ref, title, author, thumb, positionMs, playing, updatedAt}.
+    now_playing = models.JSONField(null=True, blank=True)
 
 
 class Participant(models.Model):
@@ -135,3 +139,19 @@ class ArchiveItem(models.Model):
     reaction_count = models.PositiveIntegerField(default=0)
     created_at = models.DateTimeField()
     expires_at = models.DateTimeField(db_index=True)
+
+
+class MomentTrack(models.Model):
+    """
+    A music file the broadcaster uploaded to play on their radio. The broadcaster
+    confirms they have the right to share it. Reachable only by its secret key while
+    the Moment is live, and deleted when the Moment ends. Never kept in the archive.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    moment = models.ForeignKey(Moment, on_delete=models.CASCADE, related_name="tracks")
+    file = models.CharField(max_length=200)
+    key = models.CharField(max_length=64)
+    title = models.CharField(max_length=120)
+    content_type = models.CharField(max_length=40)
+    created_at = models.DateTimeField()

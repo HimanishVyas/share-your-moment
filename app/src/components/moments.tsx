@@ -63,11 +63,21 @@ export function MomentPost({ m, onJoin, busy }: { m: MomentCard; onJoin: () => v
             <View style={{ width: 92, height: 92, borderRadius: 46, backgroundColor: 'rgba(255,255,255,0.18)', alignItems: 'center', justifyContent: 'center' }}>
               <Icon name={MEDIA_ICON[m.media]} size={44} color="#fff" />
             </View>
-            <Text style={{ color: '#fff', fontSize: 13, fontWeight: '600', opacity: 0.85 }}>{MEDIA_LABELS[m.media]} · live now</Text>
+            <Text style={{ color: '#fff', fontSize: 13, fontWeight: '600', opacity: 0.85 }}>{m.media === 'radio' ? 'Personal radio · on air' : `${MEDIA_LABELS[m.media]} · live now`}</Text>
           </View>
-          <Text style={{ color: '#fff', fontSize: 22, fontWeight: '800' }} numberOfLines={2}>
-            {m.title}
-          </Text>
+          <View style={{ gap: 6 }}>
+            {m.nowPlaying ? (
+              <View style={[st.row, { backgroundColor: 'rgba(0,0,0,0.35)', alignSelf: 'flex-start', borderRadius: 16, paddingHorizontal: 10, paddingVertical: 5, maxWidth: '100%' }]}>
+                <Icon name="musical-notes" size={14} color="#fff" />
+                <Text numberOfLines={1} style={{ color: '#fff', fontWeight: '700', fontSize: 13, flexShrink: 1 }}>
+                  {m.nowPlaying.title}
+                </Text>
+              </View>
+            ) : null}
+            <Text style={{ color: '#fff', fontSize: 22, fontWeight: '800' }} numberOfLines={2}>
+              {m.title}
+            </Text>
+          </View>
         </LinearGradient>
       </Pressable>
       <View style={{ paddingHorizontal: 12, paddingTop: 10 }}>

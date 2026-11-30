@@ -11,6 +11,8 @@ urlpatterns = [
     path("members/<uuid:member_id>", views.member_profile),
     path("moments/<uuid:moment_id>/photos", views.moment_photos),
     path("moments/<uuid:moment_id>/photos/<uuid:photo_id>/keep", views.keep_photo),
+    path("moments/<uuid:moment_id>/now-playing", views.now_playing),
+    path("moments/<uuid:moment_id>/tracks", views.moment_tracks),
     path("files/<str:kind>/<uuid:obj_id>/<str:key>", views.serve_file),
     path("moments", views.start_moment),
     path("moments/live", views.my_live_moment),

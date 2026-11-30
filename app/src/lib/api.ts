@@ -1,7 +1,21 @@
 export const API_BASE = process.env.EXPO_PUBLIC_API_URL ?? 'http://10.0.2.2:3000';
 
 export type LatLng = { lat: number; lng: number };
-export type MediaKind = 'audio' | 'voice' | 'camera' | 'image' | 'video' | 'screen';
+export type MediaKind = 'audio' | 'voice' | 'camera' | 'image' | 'video' | 'screen' | 'radio';
+export type RadioProvider = 'youtube' | 'spotify' | 'file';
+
+/** What a Moment's radio is playing. positionMs is "now" as of when it was received. */
+export type NowPlaying = {
+  provider: RadioProvider;
+  ref: string;
+  title: string;
+  author: string | null;
+  thumb: string | null;
+  link: string | null;
+  url: string | null;
+  positionMs: number;
+  playing: boolean;
+};
 export type Mode = 'nearby' | 'followers';
 export type Person = { id: string; name: string; handle: string | null; avatarHue: number };
 
@@ -28,6 +42,7 @@ export type MomentCard = {
   distance: string | null;
   participantCount: number;
   startedAt: string;
+  nowPlaying: NowPlaying | null;
 };
 export type HostMoment = MomentCard & { radiusM: number | null; anonymous: boolean; lastSeenAt: string; endedAt: string | null };
 export type LiveKitAccess = { url: string; token: string };
@@ -55,7 +70,7 @@ export type NewMoment =
 
 export type Stats = { peakListeners?: number; reactions?: number };
 
-/** A picked image, as expo-image-picker returns it. On web it also carries the File. */
+/** A picked image or audio file. On web it also carries the File. */
 export type PickedImage = { uri: string; mimeType?: string | null; fileName?: string | null; file?: Blob };
 
 export class ApiError extends Error {}
@@ -76,14 +91,15 @@ async function call<T>(userId: string | null, method: string, path: string, body
   return data as T;
 }
 
-function photoForm(img: PickedImage): FormData {
+function fileForm(field: string, f: PickedImage, fallbackName: string, fallbackType: string, extra: Record<string, string> = {}): FormData {
   const form = new FormData();
-  if (img.file) {
-    form.append('photo', img.file, img.fileName ?? 'photo.jpg');
+  if (f.file) {
+    form.append(field, f.file, f.fileName ?? fallbackName);
   } else {
     // React Native's FormData takes a { uri, name, type } object for files.
-    form.append('photo', { uri: img.uri, name: img.fileName ?? 'photo.jpg', type: img.mimeType ?? 'image/jpeg' } as unknown as Blob);
+    form.append(field, { uri: f.uri, name: f.fileName ?? fallbackName, type: f.mimeType ?? fallbackType } as unknown as Blob);
   }
+  for (const [k, v] of Object.entries(extra)) form.append(k, v);
   return form;
 }
 
@@ -103,8 +119,14 @@ export const api = (userId: string | null) => ({
   endMoment: (id: string, body: Stats & { keepSummary?: boolean } = {}) => call<HostMoment>(userId, 'POST', `/moments/${id}/end`, body),
 
   photos: (id: string) => call<{ photos: Photo[] }>(userId, 'GET', `/moments/${id}/photos`),
-  sharePhoto: (id: string, img: PickedImage) => call<Photo>(userId, 'POST', `/moments/${id}/photos`, photoForm(img)),
+  sharePhoto: (id: string, img: PickedImage) => call<Photo>(userId, 'POST', `/moments/${id}/photos`, fileForm('photo', img, 'photo.jpg', 'image/jpeg')),
   keepPhoto: (id: string, photoId: string, keep: boolean) => call<Photo>(userId, keep ? 'POST' : 'DELETE', `/moments/${id}/photos/${photoId}/keep`),
+
+  setNowPlaying: (id: string, body: { provider: RadioProvider; link?: string; trackId?: string; positionMs?: number; playing?: boolean }) =>
+    call<{ nowPlaying: NowPlaying }>(userId, 'PUT', `/moments/${id}/now-playing`, body),
+  stopRadio: (id: string) => call<{ nowPlaying: null }>(userId, 'DELETE', `/moments/${id}/now-playing`),
+  uploadTrack: (id: string, file: PickedImage) =>
+    call<{ id: string; title: string; url: string }>(userId, 'POST', `/moments/${id}/tracks`, fileForm('audio', file, 'music.mp3', 'audio/mpeg', { ownRights: 'true' })),
 
   archive: () => call<{ items: ArchiveItem[]; retentionDays: number }>(userId, 'GET', '/me/archive'),
   deleteArchiveItem: (id: string) => call<void>(userId, 'DELETE', `/me/archive/${id}`),

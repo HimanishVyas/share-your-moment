@@ -59,3 +59,13 @@ class EndMoment(Stats):
 
 class Heartbeat(Stats):
     location = LatLng(required=False)
+
+
+class NowPlaying(serializers.Serializer):
+    """The host sets what the radio is playing. `link` for YouTube/Spotify, `trackId` for an uploaded file."""
+
+    provider = serializers.ChoiceField(choices=["youtube", "spotify", "file"])
+    link = serializers.CharField(max_length=300, required=False)
+    trackId = serializers.UUIDField(required=False)
+    positionMs = serializers.IntegerField(min_value=0, max_value=24 * 3600 * 1000, default=0)
+    playing = serializers.BooleanField(default=True)

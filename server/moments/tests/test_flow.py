@@ -374,3 +374,67 @@ class PhotosAndArchive(Base):
         self.assertEqual(self.call("delete", f"/me/archive/{item['id']}", asha).status_code, 204)
         self.assertEqual(self.call("get", "/me/archive", asha).json()["items"], [])
         self.assertEqual(list(Path(self.media_root).rglob("*.jpg")), [])
+
+
+class Radio(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch("moments.radio.oembed", lambda provider, ref: {"title": "Raag Yaman", "author": "Asha's playlist", "thumb": "https://i.example/t.jpg"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_listen_along_shares_only_track_and_position(self):
+        asha, ravi = self.user("Asha"), self.user("Ravi")
+        mid = self.start(asha).json()["moment"]["id"]
+        bad = self.call("put", f"/moments/{mid}/now-playing", asha, {"provider": "youtube", "link": "https://example.com/x"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertEqual(self.call("put", f"/moments/{mid}/now-playing", ravi, {"provider": "youtube", "link": "https://youtu.be/dQw4w9WgXcQ"}).status_code, 403)
+
+        res = self.call("put", f"/moments/{mid}/now-playing", asha, {"provider": "youtube", "link": "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10", "positionMs": 5000})
+        np = res.json()["nowPlaying"]
+        self.assertEqual((np["provider"], np["ref"], np["title"], np["positionMs"]), ("youtube", "dQw4w9WgXcQ", "Raag Yaman", 5000))
+
+        # A late joiner gets the position moved on by the time that passed.
+        self.tick(timedelta(seconds=30))
+        j = self.join(ravi, mid, BENCH).json()
+        self.assertEqual(j["moment"]["media"], "radio")
+        self.assertEqual(j["moment"]["nowPlaying"]["positionMs"], 35_000)
+
+        # Paused: the position stays put.
+        self.call("put", f"/moments/{mid}/now-playing", asha, {"provider": "youtube", "link": "https://youtu.be/dQw4w9WgXcQ", "positionMs": 40_000, "playing": False})
+        self.tick(timedelta(seconds=30))
+        self.assertEqual(self.discover(ravi, BENCH)["nearby"][0]["nowPlaying"]["positionMs"], 40_000)
+
+        sp = self.call("put", f"/moments/{mid}/now-playing", asha, {"provider": "spotify", "link": "https://open.spotify.com/intl-en/track/4uLU6hMCjMI75M1A2tKUQC?si=abc"}).json()["nowPlaying"]
+        self.assertEqual((sp["ref"], sp["link"]), ("4uLU6hMCjMI75M1A2tKUQC", "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC"))
+
+        self.call("post", f"/moments/{mid}/end", asha)
+        self.assertIsNone(self.call("get", "/moments/live", asha).json()["moment"])
+
+    def test_own_music_file_needs_rights_and_is_deleted_at_end(self):
+        asha = self.user("Asha")
+        mid = self.start(asha).json()["moment"]["id"]
+
+        def upload(rights="true", name="my-song.mp3", data=b"ID3" + b"\x00" * 5000, ctype="audio/mpeg"):
+            f = SimpleUploadedFile(name, data, content_type=ctype)
+            return self.c.post(f"/moments/{mid}/tracks", {"audio": f, "ownRights": rights}, headers={"x-user-id": asha})
+
+        self.assertEqual(upload(rights="false").status_code, 400)
+        self.assertEqual(upload(name="notes.txt", ctype="text/plain").status_code, 400)
+        up = upload()
+        self.assertEqual(up.status_code, 201)
+        track = up.json()
+        self.assertEqual(track["title"], "my-song")
+
+        np = self.call("put", f"/moments/{mid}/now-playing", asha, {"provider": "file", "trackId": track["id"]}).json()["nowPlaying"]
+        self.assertEqual(np["url"], track["url"])
+
+        # Seekable: a Range request gets a partial response.
+        part = self.c.get(track["url"], headers={"Range": "bytes=10-19"})
+        self.assertEqual(part.status_code, 206)
+        self.assertEqual(part["Content-Range"], "bytes 10-19/5003")
+        self.assertEqual(len(part.content), 10)
+
+        self.call("post", f"/moments/{mid}/end", asha, {"keepSummary": True})
+        self.assertEqual(self.c.get(track["url"]).status_code, 404)
+        self.assertEqual(list(Path(self.media_root).rglob("*.mp3")), [])
